@@ -1,4 +1,5 @@
 using System;
+using System.Security;
 using Microsoft.Win32;
 
 namespace EveryGo
@@ -8,6 +9,16 @@ namespace EveryGo
     {
         public const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         public const string ValueName = "EveryGo";
+
+        /// <summary>权限类异常统一转成可读提示，避免把系统原文弹给用户。</summary>
+        private static string FriendlyMessage(Exception ex)
+        {
+            if (ex is SecurityException || ex is UnauthorizedAccessException)
+            {
+                return "当前权限受限，无法修改开机自启（可能被运行环境或安全策略限制）";
+            }
+            return ex.Message;
+        }
 
         public static string BuildValue(string exePath)
         {
@@ -70,8 +81,15 @@ namespace EveryGo
             }
             catch (Exception ex)
             {
-                error = ex.Message;
-                Logger.Error("设置开机自启失败", ex);
+                error = FriendlyMessage(ex);
+                if (ex is SecurityException || ex is UnauthorizedAccessException)
+                {
+                    Logger.Warn("设置开机自启失败：" + error);
+                }
+                else
+                {
+                    Logger.Error("设置开机自启失败", ex);
+                }
                 return false;
             }
         }
@@ -83,21 +101,35 @@ namespace EveryGo
             if (string.IsNullOrEmpty(exePath)) return;
             try
             {
-                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
+                string current;
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKeyPath, false))
                 {
                     if (key == null) return;
                     object raw = key.GetValue(ValueName);
                     if (raw == null) return;
-                    string value = raw as string;
-                    if (value != null && IsCurrent(value, exePath)) return;
-                    key.SetValue(ValueName, BuildValue(exePath), RegistryValueKind.String);
-                    Logger.Info("已修正开机自启路径：" + (value ?? "(非字符串值)") + " → " + exePath);
+                    current = raw as string;
+                    // 已经是当前路径就到此为止：读写权限不足时也不会产生无意义的失败提示。
+                    if (current != null && IsCurrent(current, exePath)) return;
                 }
+
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
+                {
+                    if (key == null) return;
+                    key.SetValue(ValueName, BuildValue(exePath), RegistryValueKind.String);
+                }
+                Logger.Info("已修正开机自启路径：" + (current ?? "(非字符串值)") + " → " + exePath);
             }
             catch (Exception ex)
             {
-                notice = "开机自启路径修正失败：" + ex.Message;
-                Logger.Error("修正开机自启路径失败", ex);
+                notice = "开机自启路径未能修正：" + FriendlyMessage(ex);
+                if (ex is SecurityException || ex is UnauthorizedAccessException)
+                {
+                    Logger.Warn(notice);
+                }
+                else
+                {
+                    Logger.Error("修正开机自启路径失败", ex);
+                }
             }
         }
     }
