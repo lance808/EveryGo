@@ -1394,7 +1394,21 @@ namespace EveryGo
         {
             if (!_readyForSave) return;
             if (WindowState != WindowState.Normal) return;
+            if (!IsVisible) return;
             if (double.IsNaN(Left) || double.IsNaN(Top)) return;
+
+            // 最小化/隐藏到托盘的过渡瞬间会短暂报告 -21333 一类离屏坐标，
+            // 只有窗口仍有足够面积落在虚拟屏幕内才认为是真实的用户拖动。
+            Rect windowRect = new Rect(Left, Top, Width, Height);
+            Rect virtualRect = new Rect(
+                SystemParameters.VirtualScreenLeft,
+                SystemParameters.VirtualScreenTop,
+                SystemParameters.VirtualScreenWidth,
+                SystemParameters.VirtualScreenHeight);
+            Rect visible = Rect.Intersect(windowRect, virtualRect);
+            double visibleArea = visible.IsEmpty ? 0 : visible.Width * visible.Height;
+            if (visibleArea < windowRect.Width * windowRect.Height * 0.35) return;
+
             _config.window.x = (int)Math.Round(Left);
             _config.window.y = (int)Math.Round(Top);
             ScheduleSave();
