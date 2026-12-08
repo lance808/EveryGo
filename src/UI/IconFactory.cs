@@ -12,7 +12,9 @@ namespace EveryGo
         Gear,
         Minimize,
         Close,
-        Plus
+        Plus,
+        ChevronUp,
+        ChevronDown
     }
 
     /// <summary>纯矢量图标，避免引入图片/字体资源。</summary>
@@ -43,6 +45,12 @@ namespace EveryGo
                         break;
                     case IconKind.Close:
                         canvas.Children.Add(StrokePath("M 4.2,4.2 L 11.8,11.8 M 11.8,4.2 L 4.2,11.8", 1.3));
+                        break;
+                    case IconKind.ChevronUp:
+                        canvas.Children.Add(StrokePath("M 4.0,9.9 L 8,6.1 L 12.0,9.9", 1.3));
+                        break;
+                    case IconKind.ChevronDown:
+                        canvas.Children.Add(StrokePath("M 4.0,6.1 L 8,9.9 L 12.0,6.1", 1.3));
                         break;
                 }
             }

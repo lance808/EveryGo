@@ -22,6 +22,7 @@ namespace EveryGo
         private TextBlock _colorText;
         private TextBlock _imageNameText;
         private CheckBox _glassToggle;
+        private CheckBox _collapsedToggle;
         private SliderRow _opacityRow;
         private SliderRow _imageOpacityRow;
         private SliderRow _imageBlurRow;
@@ -79,6 +80,8 @@ namespace EveryGo
                 Background = Theme.CardBackground(Config.DefaultColor, Config.DefaultOpacity),
                 Effect = Theme.CardShadow()
             };
+            // 卡片不能压到右上角 X 的命中区，否则“看得见却点不中”。
+            Panel.SetZIndex(_card, 10);
 
             Grid cardContent = new Grid();
 
@@ -191,7 +194,16 @@ namespace EveryGo
                 if (_suppressUi) return;
                 _main.UpdateAppearance(delegate(AppearanceConfig appearance) { appearance.glass = on; });
             });
-            body.Children.Add(UiControls.SettingRow("玻璃质感", _glassToggle));
+            // 整行可点：点文字也能切换，避免“点了没反应”的落差。
+            Grid glassRow = UiControls.SettingRow("玻璃质感", _glassToggle);
+            glassRow.Cursor = Cursors.Hand;
+            glassRow.Tag = "interactive";
+            glassRow.MouseLeftButtonUp += delegate
+            {
+                if (_suppressUi || _glassToggle == null) return;
+                _glassToggle.IsChecked = !(_glassToggle.IsChecked == true);
+            };
+            body.Children.Add(glassRow);
             FrameworkElement reset = UiControls.LinkButton("恢复默认外观", RestoreDefaultAppearance);
             reset.Margin = new Thickness(0, 8, 0, 0);
             body.Children.Add(reset);
@@ -204,6 +216,21 @@ namespace EveryGo
                     new string[] { "4 列", "5 列", "6 列" },
                     Config.IndexOfGridColumnOption(_config.gridColumns),
                     delegate(int index) { _main.SetGridColumns(Config.GridColumnOptions[index]); })));
+            _collapsedToggle = UiControls.ToggleSwitch(_config.collapsed, delegate(bool on)
+            {
+                if (_suppressUi) return;
+                _main.SetCollapsed(on);
+            });
+            body.Children.Add(UiControls.SettingRow("单行折叠", _collapsedToggle));
+            TextBlock collapseHint = new TextBlock
+            {
+                Text = "始终显示一行：用面板下方上下箭头或鼠标滚轮切换，按住中键左右拖动也可翻行。",
+                FontSize = 10,
+                Foreground = Theme.TextMutedBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 2)
+            };
+            body.Children.Add(collapseHint);
             body.Children.Add(UiControls.Gap(8));
 
             body.Children.Add(UiControls.SectionLabel("数据"));
@@ -253,6 +280,7 @@ namespace EveryGo
             UpdateColorUi();
             UpdateImageName();
             UpdateAppearancePanels();
+            RefreshCollapsedToggle();
         }
 
         private FrameworkElement BuildColorRow()
@@ -540,6 +568,17 @@ namespace EveryGo
             bool imageMode = _config.appearance.type == Config.AppearanceImage;
             _solidPanel.Visibility = imageMode ? Visibility.Collapsed : Visibility.Visible;
             _imagePanel.Visibility = imageMode ? Visibility.Visible : Visibility.Collapsed;
+            RefreshCollapsedToggle();
+        }
+
+        /// <summary>折叠开关可能在别处被改（设置重开/恢复默认），打开时保持同步。</summary>
+        private void RefreshCollapsedToggle()
+        {
+            if (_collapsedToggle == null || _config == null) return;
+            if (_collapsedToggle.IsChecked == _config.collapsed) return;
+            _suppressUi = true;
+            _collapsedToggle.IsChecked = _config.collapsed;
+            _suppressUi = false;
         }
 
         private void OpenDataDirectory()

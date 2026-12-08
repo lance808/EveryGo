@@ -20,6 +20,12 @@ namespace EveryGo
         public static readonly Brush CardBorderBrush = Frozen(new SolidColorBrush(Color.FromArgb(36, 255, 255, 255)));
         /// <summary>玻璃描边：左上亮、右下暗，模拟顶光和侧光。</summary>
         public static readonly Brush CardRimBrush = CreateCardRimBrush();
+        /// <summary>
+        /// 工具栏图标静止时的填充：仅用于覆盖抗锯齿边缘，不能是 Transparent。
+        /// 透明画刷不参与命中测试，会让图标边缘 1px 露到下方“六点拖动手柄”上，
+        /// 表现为点击图标（尤其右上角 X）落点偏移。
+        /// </summary>
+        public static readonly Brush TransparentHitBrush = Frozen(new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)));
         public static readonly Brush DividerBrush = Frozen(new SolidColorBrush(Color.FromArgb(20, 255, 255, 255)));
 
         public static readonly Brush TileBackgroundBrush = Frozen(new SolidColorBrush(Color.FromArgb(15, 255, 255, 255)));

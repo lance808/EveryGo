@@ -12,6 +12,10 @@ namespace EveryGo
         public const double ToolbarHeight = 28;
         public const double ToolbarToGridGap = 8;
         public const double GridGap = 10;
+        /// <summary>折叠模式：网格与翻页条之间的间隙。</summary>
+        public const double PagerGap = 6;
+        /// <summary>折叠模式上下箭头条高度。</summary>
+        public const double PagerHeight = 20;
         public const double ContentBottomPadding = 14;
         public const double TileRadius = 14;
         public const double IconSize = 44;
@@ -72,6 +76,18 @@ namespace EveryGo
                 + ContentBottomPadding;
         }
 
+        /// <summary>折叠模式多出的一条翻页箭头：间隙 + 条高。</summary>
+        public static double PagerChromeHeight()
+        {
+            return PagerGap + PagerHeight;
+        }
+
+        /// <summary>折叠模式窗口高：一行方块 + 翻页条。</summary>
+        public static double CollapsedWindowHeight(int columns, bool withLabels)
+        {
+            return ChromeHeight() + PagerChromeHeight() + ItemHeight(columns, withLabels);
+        }
+
         public static double WindowHeight(int rows, int columns, bool withLabels)
         {
             return ChromeHeight() + GridHeight(rows, columns, withLabels);
@@ -82,6 +98,33 @@ namespace EveryGo
             int count = Math.Max(0, appCount);
             if (count == 0) return 1;
             return (int)Math.Ceiling(count / (double)columns);
+        }
+
+        /// <summary>折叠模式最多可翻的总行数；空面板也保留「＋」这一行。</summary>
+        public static int PageCount(int totalItems, int columns)
+        {
+            return Math.Max(1, RowCount(Math.Max(1, totalItems), columns));
+        }
+
+        /// <summary>把目标行钳制在 [0, 总行数-1]。</summary>
+        public static int ClampRow(int row, int totalItems, int columns)
+        {
+            int max = PageCount(totalItems, columns) - 1;
+            if (row < 0) return 0;
+            if (row > max) return max;
+            return row;
+        }
+
+        /// <summary>折叠模式下单个滚轮刻度固定翻一行。</summary>
+        public static int WheelRows()
+        {
+            return 1;
+        }
+
+        /// <summary>折叠模式网格相对整格的纵向偏移（让当前行对齐网格顶部）。</summary>
+        public static double CollapsedOffset(int row, int columns, bool withLabels)
+        {
+            return Math.Max(0, row) * (ItemHeight(columns, withLabels) + GridGap);
         }
     }
 }

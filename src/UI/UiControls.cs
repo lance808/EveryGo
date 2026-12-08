@@ -7,21 +7,28 @@ using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
+using System.Windows.Shapes;
 
 namespace EveryGo
 {
-    /// <summary>工具栏图标按钮：默认 35% 不透明，悬停 90%，150ms ease-out。</summary>
+    /// <summary>
+    /// 工具栏图标按钮：默认 35% 不透明，悬停 90%，150ms ease-out。
+    /// 24×24 命中区域与布局尺寸严格一致，静止时也用 1/255 黑色填充，
+    /// 保证整个方块都能命中，点击位置与看到的图标中心一致。
+    /// </summary>
     internal sealed class ToolbarIcon : Border
     {
+        /// <summary>命中区域边长（DIP）。</summary>
+        public const double HitSize = 24;
         private const double IdleOpacity = 0.35;
         private const double HoverOpacity = 0.9;
         private bool _active;
 
         public ToolbarIcon(string tooltip, IconKind kind)
         {
-            Width = 24;
-            Height = 24;
-            Background = Brushes.Transparent;
+            Width = HitSize;
+            Height = HitSize;
+            Background = Theme.TransparentHitBrush;
             CornerRadius = new CornerRadius(6);
             Tag = "interactive";
             Opacity = IdleOpacity;
@@ -29,19 +36,26 @@ namespace EveryGo
             Cursor = Cursors.Hand;
             ToolTipService.SetInitialShowDelay(this, 350);
             ToolTipService.SetShowDuration(this, 5000);
+            UseLayoutRounding = false;
 
             // 显式 24×24 容器 + 16×16 居中图标，保证视觉中心与点击区域中心一致。
             Grid hitArea = new Grid
             {
-                Width = 24,
-                Height = 24,
-                Background = Brushes.Transparent
+                Width = HitSize,
+                Height = HitSize,
+                Background = Theme.TransparentHitBrush
             };
             FrameworkElement icon = IconFactory.Create(kind, 16);
+            // 图标不做矩形命中，点击统一由外层 24×24 方块处理。
+            icon.IsHitTestVisible = false;
             icon.HorizontalAlignment = HorizontalAlignment.Center;
             icon.VerticalAlignment = VerticalAlignment.Center;
             hitArea.Children.Add(icon);
             Child = hitArea;
+
+            // 子元素铺满 24×24 时不一定撑开父 Border，这里显式兜底尺寸。
+            Measure(new System.Windows.Size(HitSize, HitSize));
+            Arrange(new System.Windows.Rect(0, 0, HitSize, HitSize));
         }
 
         public void SetActive(bool active)
@@ -60,7 +74,7 @@ namespace EveryGo
         protected override void OnMouseLeave(MouseEventArgs e)
         {
             base.OnMouseLeave(e);
-            Background = Brushes.Transparent;
+            Background = Theme.TransparentHitBrush;
             AnimateTo(_active ? HoverOpacity : IdleOpacity);
         }
 
@@ -356,6 +370,59 @@ namespace EveryGo
             }
         }
 
+        /// <summary>
+        /// 折叠模式上下翻页箭头：24×24 命中方块 + 16×16 居中实心箭头，
+        /// 视觉与命中区同心；到页首/页尾时变淡且不可点击。
+        /// </summary>
+        public static FrameworkElement PageArrow(bool up, Action onClick)
+        {
+            Grid hitArea = new Grid { Width = ToolbarIcon.HitSize, Height = ToolbarIcon.HitSize };
+
+            FrameworkElement icon = IconFactory.Create(up ? IconKind.ChevronUp : IconKind.ChevronDown, 14);
+            icon.IsHitTestVisible = false;
+            hitArea.Children.Add(icon);
+
+            Border button = new Border
+            {
+                Width = ToolbarIcon.HitSize,
+                Height = ToolbarIcon.HitSize,
+                CornerRadius = new CornerRadius(6),
+                Background = Theme.TransparentHitBrush,
+                Child = hitArea,
+                Cursor = Cursors.Hand,
+                Tag = "interactive",
+                Opacity = 0.9,
+                UseLayoutRounding = false
+            };
+            button.ToolTip = MakeToolTip(up ? "上一行" : "下一行");
+            ToolTipService.SetInitialShowDelay(button, 350);
+            ToolTipService.SetShowDuration(button, 5000);
+
+            button.MouseEnter += delegate
+            {
+                if (button.IsEnabled) button.Background = Theme.IconHoverBrush;
+            };
+            button.MouseLeave += delegate
+            {
+                button.Background = Theme.TransparentHitBrush;
+            };
+            button.MouseLeftButtonUp += delegate
+            {
+                if (button.IsEnabled && onClick != null) onClick();
+            };
+            return button;
+        }
+
+        public static void SetPageArrowEnabled(FrameworkElement arrow, bool isEnabled)
+        {
+            Border button = arrow as Border;
+            if (button == null) return;
+            button.IsEnabled = isEnabled;
+            button.Cursor = isEnabled ? Cursors.Hand : Cursors.Arrow;
+            button.Opacity = isEnabled ? 0.9 : 0.28;
+            button.Background = Theme.TransparentHitBrush;
+        }
+
         public static FrameworkElement LinkButton(string label, Action onClick)
         {
             TextBlock text = new TextBlock
@@ -369,13 +436,24 @@ namespace EveryGo
             {
                 Padding = new Thickness(0, 2, 0, 2),
                 Cursor = Cursors.Hand,
-                Background = Brushes.Transparent,
+                Background = Theme.TransparentHitBrush,
                 Child = text,
                 Tag = "interactive",
                 HorizontalAlignment = HorizontalAlignment.Left
             };
-            button.MouseEnter += delegate { text.Opacity = 1.0; };
-            button.MouseLeave += delegate { text.Opacity = 0.8; };
+            // 换深色背景时恢复为透明（文字本身仍可命中）。
+            TextBlock linkText = text;
+            Border linkButton = button;
+            linkButton.MouseEnter += delegate
+            {
+                linkText.Opacity = 1.0;
+                linkButton.Background = Theme.PillHoverBrush;
+            };
+            linkButton.MouseLeave += delegate
+            {
+                linkText.Opacity = 0.8;
+                linkButton.Background = Theme.TransparentHitBrush;
+            };
             text.Opacity = 0.8;
             button.MouseLeftButtonUp += delegate
             {

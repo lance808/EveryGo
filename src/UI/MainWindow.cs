@@ -28,6 +28,11 @@ namespace EveryGo
         private Border _bottomShade;
         private Grid _gridHost;
         private ScrollViewer _gridScroll;
+        private Border _pager;
+        private FrameworkElement _pagerUp;
+        private FrameworkElement _pagerDown;
+        private TextBlock _pagerText;
+        private int _visibleRow;
         private ToolbarIcon _pinIcon;
         private SettingsWindow _settings;
         private TrayService _tray;
@@ -193,10 +198,15 @@ namespace EveryGo
             };
             layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
             layout.Children.Add(BuildToolbar());
 
             _gridHost = new Grid();
+            _gridHost.ClipToBounds = true;
+            _gridHost.SizeChanged += delegate { UpdatePagerUi(); };
+            // 滚动只由折叠模式接管；先挂到这里，网格铺满可见区域时仍能收到滚轮。
+            _gridHost.PreviewMouseWheel += OnGridPreviewMouseWheel;
             _gridScroll = new ScrollViewer
             {
                 Content = _gridHost,
@@ -209,8 +219,13 @@ namespace EveryGo
                 Margin = new Thickness(0, LayoutMetrics.ToolbarToGridGap, 0, 0),
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
+            _gridScroll.PreviewMouseWheel += OnGridPreviewMouseWheel;
             Grid.SetRow(_gridScroll, 1);
             layout.Children.Add(_gridScroll);
+
+            _pager = BuildPager();
+            Grid.SetRow(_pager, 2);
+            layout.Children.Add(_pager);
 
             _cardContent.Children.Add(layout);
             _card.Child = _cardContent;
@@ -281,6 +296,47 @@ namespace EveryGo
 
             bar.Children.Add(icons);
             return bar;
+        }
+
+        /// <summary>折叠模式翻页条：左侧「行序号」，右侧向上 / 向下箭头。</summary>
+        private Border BuildPager()
+        {
+            Grid bar = new Grid { Height = LayoutMetrics.PagerHeight };
+            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _pagerText = new TextBlock
+            {
+                Text = "",
+                FontSize = 10,
+                Foreground = Theme.TextMutedBrush,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            bar.Children.Add(_pagerText);
+
+            _pagerUp = UiControls.PageArrow(true, delegate { StepRow(-1); });
+            _pagerUp.VerticalAlignment = VerticalAlignment.Center;
+            _pagerUp.Margin = new Thickness(0, 0, 2, 0);
+            Grid.SetColumn(_pagerUp, 1);
+            bar.Children.Add(_pagerUp);
+
+            _pagerDown = UiControls.PageArrow(false, delegate { StepRow(1); });
+            _pagerDown.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(_pagerDown, 2);
+            bar.Children.Add(_pagerDown);
+
+            Border host = new Border
+            {
+                Height = LayoutMetrics.PagerHeight,
+                Margin = new Thickness(0, LayoutMetrics.PagerGap, 0, 0),
+                Background = Theme.TransparentHitBrush,
+                Child = bar,
+                Visibility = Visibility.Collapsed
+            };
+            // 翻页条自身吃下滚轮，避免被主面板拖动逻辑吞掉。
+            host.PreviewMouseWheel += OnGridPreviewMouseWheel;
+            return host;
         }
 
         private FrameworkElement BuildDragHandle()
@@ -547,22 +603,31 @@ namespace EveryGo
 
         private void RebuildPanel()
         {
+            // 先按数据钳制当前行，避免删减应用后停在越界行显示空白。
+            _visibleRow = LayoutMetrics.ClampRow(_visibleRow, TotalItemCount, _config.gridColumns);
             ApplyWindowSize();
             RenderGrid();
+            SnapGridOffset();
+            UpdatePagerUi();
         }
 
         private void ApplyWindowSize()
         {
             int columns = _config.gridColumns;
             int totalItems = Math.Max(1, _config.apps.Count + 1);
+            bool collapsed = _config.collapsed;
             int rows = LayoutMetrics.RowCount(totalItems, columns);
             bool withLabels = _config.apps.Count > 0;
 
             double fullGridHeight = LayoutMetrics.GridHeight(rows, columns, withLabels);
             double chromeHeight = LayoutMetrics.ChromeHeight();
+            if (collapsed) chromeHeight += LayoutMetrics.PagerChromeHeight();
             double maxWindowHeight = SystemParameters.WorkArea.Height * 0.8;
             double maxGridHeight = Math.Max(0, maxWindowHeight - chromeHeight);
-            double shownGridHeight = Math.Min(fullGridHeight, maxGridHeight);
+            double collapsedHeight = LayoutMetrics.ItemHeight(columns, withLabels);
+            double shownGridHeight = collapsed
+                ? Math.Min(collapsedHeight, maxGridHeight)
+                : Math.Min(fullGridHeight, maxGridHeight);
 
             Width = LayoutMetrics.WindowWidth(columns);
             _gridHost.Width = LayoutMetrics.GridWidth(columns);
@@ -571,6 +636,128 @@ namespace EveryGo
             MaxHeight = maxWindowHeight;
             Height = chromeHeight + shownGridHeight;
             ClampToWorkArea();
+        }
+
+        /// <summary>当前是否处于折叠模式（只看一屏一行）。</summary>
+        private bool IsCollapsed
+        {
+            get { return _config != null && _config.collapsed; }
+        }
+
+        private int TotalItemCount
+        {
+            get { return Math.Max(1, _config.apps.Count + 1); }
+        }
+
+        /// <summary>折叠模式翻页：正数向下、负数向上，到边界即停。</summary>
+        private void StepRow(int delta)
+        {
+            if (!IsCollapsed || delta == 0) return;
+            int totalItems = TotalItemCount;
+            int columns = _config.gridColumns;
+            int target = LayoutMetrics.ClampRow(_visibleRow + delta, totalItems, columns);
+            if (target == _visibleRow)
+            {
+                if (_gridHost != null) SnapGridOffset();
+                UpdatePagerUi();
+                return;
+            }
+            _visibleRow = target;
+            AnimateGridOffset();
+            UpdatePagerUi();
+        }
+
+        private void OnGridPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+        {
+            if (!IsCollapsed) return;
+            if (e.Delta == 0) return;
+            StepRow(e.Delta > 0 ? -1 : 1);
+            e.Handled = true;
+        }
+
+        /// <summary>把网格整体上移，让当前行对齐网格区域顶部。</summary>
+        private void ApplyGridOffset(bool animate)
+        {
+            if (_gridHost == null) return;
+            if (!IsCollapsed)
+            {
+                _gridHost.RenderTransform = null;
+                return;
+            }
+
+            int columns = _config.gridColumns;
+            bool withLabels = _config.apps.Count > 0;
+            double offset = -LayoutMetrics.CollapsedOffset(_visibleRow, columns, withLabels);
+
+            TranslateTransform transform = _gridHost.RenderTransform as TranslateTransform;
+            if (transform == null)
+            {
+                transform = new TranslateTransform(0, 0);
+                _gridHost.RenderTransform = transform;
+            }
+
+            if (!animate)
+            {
+                transform.BeginAnimation(TranslateTransform.YProperty, null);
+                transform.Y = offset;
+                return;
+            }
+
+            DoubleAnimation slide = new DoubleAnimation(offset, TimeSpan.FromMilliseconds(170));
+            slide.EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut };
+            slide.FillBehavior = FillBehavior.HoldEnd;
+            transform.BeginAnimation(TranslateTransform.YProperty, slide);
+        }
+
+        private void AnimateGridOffset()
+        {
+            ApplyGridOffset(true);
+        }
+
+        private void SnapGridOffset()
+        {
+            ApplyGridOffset(false);
+        }
+
+        private void UpdatePagerUi()
+        {
+            if (_pager == null || _pagerUp == null || _pagerDown == null) return;
+            if (!IsCollapsed)
+            {
+                _pager.Visibility = Visibility.Collapsed;
+                _pagerText.Text = "";
+                return;
+            }
+
+            _pager.Visibility = Visibility.Visible;
+            int columns = _config.gridColumns;
+            int totalItems = TotalItemCount;
+            int pages = LayoutMetrics.PageCount(totalItems, columns);
+            _visibleRow = LayoutMetrics.ClampRow(_visibleRow, totalItems, columns);
+
+            bool canUp = _visibleRow > 0;
+            bool canDown = _visibleRow < pages - 1;
+            UiControls.SetPageArrowEnabled(_pagerUp, canUp);
+            UiControls.SetPageArrowEnabled(_pagerDown, canDown);
+
+            int first = _visibleRow * columns + 1;
+            int last = Math.Min(totalItems, first + columns - 1);
+            _pagerText.Text = pages > 1
+                ? "第 " + (_visibleRow + 1) + "/" + pages + " 行 · " + first + "-" + last + " / " + totalItems
+                : "共 " + totalItems + " 项";
+        }
+
+        public void SetCollapsed(bool collapsed)
+        {
+            if (_config.collapsed == collapsed) return;
+            _config.collapsed = collapsed;
+            if (collapsed)
+            {
+                _visibleRow = 0;
+            }
+            RebuildPanel();
+            ScheduleSave();
+            Logger.Info("面板显示模式：" + (collapsed ? "折叠（单行 + 翻页）" : "展开（完整网格）"));
         }
 
         private void RenderGrid()
@@ -587,7 +774,11 @@ namespace EveryGo
             double itemHeight = LayoutMetrics.ItemHeight(columns, withLabels);
 
             int totalItems = _config.apps.Count + 1;
-            int rows = Math.Max(1, (int)Math.Ceiling(totalItems / (double)columns));
+            // 折叠模式按整行翻页：把最后一行补齐到整列，换行时不会出现半行错位。
+            int layoutItems = IsCollapsed && totalItems > columns
+                ? (int)Math.Ceiling(totalItems / (double)columns) * columns
+                : totalItems;
+            int rows = Math.Max(1, (int)Math.Ceiling(layoutItems / (double)columns));
             for (int i = 0; i < rows; i++)
             {
                 double rowHeight = itemHeight + (i < rows - 1 ? LayoutMetrics.GridGap : 0);
@@ -599,7 +790,7 @@ namespace EveryGo
             for (int row = 0; row < rows; row++)
             {
                 int rowStart = row * columns;
-                int rowCount = Math.Min(columns, totalItems - rowStart);
+                int rowCount = Math.Min(columns, layoutItems - rowStart);
 
                 StackPanel rowPanel = new StackPanel
                 {
@@ -941,6 +1132,7 @@ namespace EveryGo
         {
             if (!Config.IsValidGridColumnCount(columns) || columns == _config.gridColumns) return;
             _config.gridColumns = columns;
+            _visibleRow = 0;
             RebuildPanel();
             ScheduleSave();
         }
@@ -1138,8 +1330,14 @@ namespace EveryGo
             ApplyTopmost(!_config.window.topmost);
         }
 
+        /// <summary>长按拖动窗口（六点手柄）与「鼠标中键拖动」滚轮：折叠模式下左右拖动换行。</summary>
         private void OnCardMouseDown(object sender, MouseButtonEventArgs e)
         {
+            if (e.ChangedButton == MouseButton.Middle)
+            {
+                if (IsCollapsed) BeginWheelDrag(e);
+                return;
+            }
             if (e.ButtonState != MouseButtonState.Pressed) return;
             if (UiControls.IsInteractive(e.OriginalSource)) return;
             try
@@ -1149,6 +1347,47 @@ namespace EveryGo
             catch (InvalidOperationException)
             {
             }
+        }
+
+        /// <summary>中键拖动翻行：按下后记录下来，左右每移动 24 DIP 翻一行，松开结束。</summary>
+        private void BeginWheelDrag(MouseButtonEventArgs e)
+        {
+            FrameworkElement source = e.OriginalSource as FrameworkElement;
+            Window window = source == null ? this : Window.GetWindow(source);
+            if (window == null) return;
+
+            double startX = e.GetPosition(window).X;
+            int step = 0;
+            MouseEventHandler onMove = null;
+            MouseButtonEventHandler onUp = null;
+
+            onMove = delegate(object s, MouseEventArgs args)
+            {
+                if (args.MiddleButton != MouseButtonState.Pressed) return;
+                double dx = args.GetPosition(window).X - startX;
+                int targetStep = (int)(dx / 24.0);
+                if (targetStep == step) return;
+                StepRow(targetStep > step ? 1 : -1);
+                step = targetStep;
+            };
+            onUp = delegate(object s, MouseButtonEventArgs args)
+            {
+                if (args.ChangedButton != MouseButton.Middle) return;
+                window.MouseMove -= onMove;
+                window.MouseUp -= onUp;
+                if (window.IsMouseCaptured) window.ReleaseMouseCapture();
+            };
+
+            window.MouseMove += onMove;
+            window.MouseUp += onUp;
+            try
+            {
+                window.CaptureMouse();
+            }
+            catch (InvalidOperationException)
+            {
+            }
+            e.Handled = true;
         }
 
         private void OnLocationChanged(object sender, EventArgs e)

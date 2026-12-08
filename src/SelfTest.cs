@@ -52,6 +52,8 @@ namespace EveryGo
                 RunCase(cases, "名称回退与重复项去重", TestNameFallback);
                 RunCase(cases, "原子写入与 config.bak", delegate { TestBackup(tempRoot); });
                 RunCase(cases, "面板尺寸计算", TestLayoutMetrics);
+                RunCase(cases, "折叠模式行数/翻页", TestCollapseMetrics);
+                RunCase(cases, "折叠模式配置往返", delegate { TestCollapsedConfig(tempRoot); });
                 RunCase(cases, "启动参数与工作目录", TestLaunchSpec);
                 RunCase(cases, "开机自启值与路径判定", TestAutostartValue);
                 RunCase(cases, "图标提取与缓存", delegate { TestIconCache(tempRoot); });
@@ -402,6 +404,67 @@ namespace EveryGo
             Expect(LayoutMetrics.TileSize(4) == 72, "4 列方块应为 72");
             Expect(LayoutMetrics.TileSize(5) == 64, "5 列方块应为 64");
             Expect(LayoutMetrics.TileSize(6) == 56, "6 列方块应为 56");
+        }
+
+        private static void TestCollapseMetrics()
+        {
+            // 折叠模式窗口 = 外框 + 翻页条 + 一行；4 列带名称时高 210。
+            Expect(Math.Abs(LayoutMetrics.CollapsedWindowHeight(4, true) - 210) < 0.01,
+                "4 列折叠窗口高应为 210");
+            Expect(Math.Abs(LayoutMetrics.CollapsedWindowHeight(4, false) - 192) < 0.01,
+                "空面板折叠窗口高应为 192");
+            Expect(LayoutMetrics.PageCount(1, 4) == 1, "仅「＋」时应为 1 行");
+            Expect(LayoutMetrics.PageCount(13, 4) == 4, "13 项 4 列应为 4 行");
+            Expect(LayoutMetrics.PageCount(12, 4) == 3, "12 项 4 列应为 3 行（整除不多算一行）");
+
+            Expect(LayoutMetrics.ClampRow(-3, 13, 4) == 0, "行号不应小于 0");
+            Expect(LayoutMetrics.ClampRow(99, 13, 4) == 3, "行号应钳制到最后一行");
+            Expect(LayoutMetrics.ClampRow(2, 13, 4) == 2, "合法行号应保留");
+
+            // 折叠偏移必须等于整行步长，换行才不会出现半行错位。
+            double step = LayoutMetrics.CollapsedOffset(1, 4, true);
+            Expect(Math.Abs(step - (LayoutMetrics.ItemHeight(4, true) + LayoutMetrics.GridGap)) < 0.01,
+                "折叠偏移应为单行步长 100");
+            Expect(Math.Abs(LayoutMetrics.CollapsedOffset(3, 4, true) - step * 3) < 0.01,
+                "第 4 行偏移应为 3 倍步长");
+            Expect(LayoutMetrics.CollapsedOffset(-1, 4, true) == 0, "负行号偏移应为 0");
+            Expect(LayoutMetrics.WheelRows() == 1, "滚轮一格应翻一行");
+
+            bool defaultsToExpanded = new Config().collapsed;
+            Expect(!defaultsToExpanded, "默认应为展开模式");
+
+            // 展开模式高度口径 = 外框 + 整格（3×90 + 2×10）。
+            Expect(Math.Abs(LayoutMetrics.WindowHeight(3, 4, true)
+                - (LayoutMetrics.ChromeHeight() + LayoutMetrics.GridHeight(3, 4, true))) < 0.01,
+                "3 行展开窗口高应为外框 + 整格高度");
+            Expect(Math.Abs(LayoutMetrics.WindowHeight(1, 4, true) - LayoutMetrics.CollapsedWindowHeight(4, true)
+                + LayoutMetrics.PagerChromeHeight()) < 0.01,
+                "折叠窗口高 = 单行展开窗口高 + 翻页条");
+        }
+
+        private static void TestCollapsedConfig(string tempRoot)
+        {
+            AppPaths paths = AppPaths.ForDirectory(Path.Combine(tempRoot, "collapsed"));
+            ConfigStore store = new ConfigStore(paths);
+
+            Config config = new Config();
+            config.collapsed = true;
+            config.gridColumns = 6;
+            config.apps.Add(new AppEntry("c1", @"D:\工具\折叠 测试.exe", "折叠 测试"));
+            store.Save(config);
+
+            string notice;
+            Config loaded = store.Load(out notice);
+            Expect(notice == "", "折叠配置不应触发损坏回退");
+            Expect(loaded.collapsed, "collapsed 应持久化为 true");
+            Expect(loaded.gridColumns == 6, "折叠模式下网格列数应保持");
+            Expect(loaded.apps.Count == 1, "折叠模式下应用列表应保持");
+
+            // 旧配置没有 collapsed 字段时按展开读取，不报错。
+            File.WriteAllText(paths.ConfigFile, "{\"version\":1,\"apps\":[],\"gridColumns\":4}", Utf8NoBom);
+            Config legacy = store.Load(out notice);
+            Expect(notice == "", "缺少 collapsed 字段不应视为损坏");
+            Expect(!legacy.collapsed, "旧配置应默认展开");
         }
 
         private static void TestLaunchSpec()

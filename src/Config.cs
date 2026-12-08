@@ -117,6 +117,8 @@ namespace EveryGo
         public string lastBrowseDir { get; set; }
         public int gridColumns { get; set; }
         public string consoleMode { get; set; }
+        /// <summary>折叠模式：面板始终只显示一行，用上下箭头或滚轮换行。</summary>
+        public bool collapsed { get; set; }
 
         public Config()
         {
@@ -128,6 +130,7 @@ namespace EveryGo
             lastBrowseDir = "";
             gridColumns = 4;
             consoleMode = ConsoleMinimized;
+            collapsed = false;
         }
 
         public void Normalize()

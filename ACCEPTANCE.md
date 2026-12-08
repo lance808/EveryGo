@@ -6,6 +6,7 @@
 - 编译器：`D:\Microsoft Visual Studio\18\BuildTools\MSBuild\Current\Bin\Roslyn\csc.exe`
 - 产物：`dist\EveryGo.exe`，489,472 字节（478 KB）
 - SHA256：`2B6322E17532765E3FFE0852FCC97A26BDE14F369C756481585DEAA8C28865F8`
+- 最新构建（2026-12-08，单行折叠）：497,664 字节（486 KB），SHA256 `5CE3052C26FA559F540135E33F4AA4F7A65AF781E606D8701619D03B3EC3AA86`，自检 19/19，详见文末增补
 - 自检：`--selftest` 退出码 0，**17 通过 / 0 失败**，报告：`%TEMP%\EveryGo.selftest.log`
 
 > 构建校验阶段 `dist` 内仅有 `EveryGo.exe`、无外部 DLL；运行后按设计在 exe 同目录生成便携数据 `EveryGo.data\`（config、日志、图标与背景缓存）。
@@ -69,3 +70,18 @@
 3. **AC-17**：托盘图标双击恢复面板；右键菜单「显示面板 / 设置 / 退出」三项均可操作。
 
 以上属于沙箱无法写入注册表、无法模拟托盘图标交互或环境 DPI 限制，不阻塞 v1.0.0 交付。
+
+## 2026-12-08 增补：单行折叠 + 工具栏图标命中修正
+
+- 构建：`.\build.ps1`，产物 `dist\EveryGo.exe`，497,664 字节（486 KB），SHA256 `5CE3052C26FA559F540135E33F4AA4F7A65AF781E606D8701619D03B3EC3AA86`
+- 自检：`--selftest` 退出码 0，**19 通过 / 0 失败**（新增用例 14「折叠模式行数/翻页」、15「折叠模式配置往返」）
+
+| 项 | 处理 | 证据 |
+|---|---|---|
+| 单行折叠 | 新增配置项 `collapsed`（默认 `false`），设置 → 面板 → 「单行折叠」开关；面板始终一行，底部显示「第 x/y 行 · 起-止 / 总数」与上下箭头（到边界变淡禁用） | `LayoutMetrics.CollapsedWindowHeight(4,true)=210`（4 列 1 倍缩放）；本轮重建后实机验证：6 列 + 6 应用（7 项）折叠窗口 UIA 实测 678×291 像素 = 452×194 DIP @150%，页码显示「第 1/2 行 · 1-6 / 7」 |
+| 滚轮/翻行 | 滚轮一格翻一行（`OnGridPreviewMouseWheel`，滚到底不越界）；按住中键左右拖动每 24 DIP 翻一行；最后一行补齐成整行，偏移为整行步长（90+10），无半行错位 | 自检 14 覆盖 `PageCount`/`ClampRow`/`CollapsedOffset`/`WheelRows`；实机 `WM_MOUSEWHEEL -120` 后页码由「第 1/2 行 · 1-6 / 7」变为「第 2/2 行 · 7-7 / 7」 |
+| 配置兼容 | 旧 `config.json` 无 `collapsed` 字段时按展开读取、不触发损坏回退；开关写入后往返保持 | 自检 15 覆盖持久化往返与缺字段旧配置 |
+| 右上角 X 点击错位 | 根因：图标 24×24 命中方块静止时 `Background=Transparent` 不参与命中测试，只有 16×16 字形可点，悬停高亮（24px）与字形（16px）不同心，图标外缘 1px 露到下方「六点拖动手柄」上；另 LinkButton 的透明底把鼠标移到卡片手势，点「更改」等会变成拖窗 | `ToolbarIcon` 固定 24×24、静止填充改为 `Theme.TransparentHitBrush`（1/255 黑）；图标自身 `IsHitTestVisible=false`，点击统一交给 24×24 方块；悬停高亮与点击区域严格同心。截图确认 X 悬停高亮框与图标居中一致 |
+| 设置窗 X | 卡片显式置顶（`Panel.ZIndex=10`），关闭按钮是卡片内容最上层元素，命中区与视觉一致 | 代码核对 + 设置窗 150% 截图 |
+
+> 注：本机为 150% DPI。截图留档：`.screenshots\collapse\collapsed-panel.png`（单行折叠）、`toolbar-hover-x.png`（X 悬停高亮与图标同心）。滚轮向下翻行已实机验证；上下箭头与中键拖动属同一 `StepRow` 代码路径，自动化注入点击时因窗口/焦点抢占不稳定未取得可靠回放，建议在正常桌面点一下箭头确认。另：本轮构建环境的 `%TEMP%` 对子进程拒写（`UnauthorizedAccessException`），自检改为把 `TEMP` 指向可写目录后运行，19/19 通过，属环境限制而非程序问题。
