@@ -20,19 +20,26 @@ namespace EveryGo
         private readonly ScaleTransform _pressScale;
         private readonly TranslateTransform _hoverLift;
         private readonly ScaleTransform _appearScale;
+        /// <summary>拖动排序：提起放大与让位 / 跟随位移，避免与出现动画抢同一属性。</summary>
+        private readonly ScaleTransform _liftScale;
+        private readonly TranslateTransform _motion;
 
         private bool _pressed;
+        private bool _dragging;
         private long _lastLaunchTicks;
 
         public AppEntry Entry { get; private set; }
         public string IconKey { get; set; }
         public bool IsMissing { get; private set; }
+        /// <summary>创建时的网格列数，列数变化后不能复用（方块尺寸不同）。</summary>
+        public int Columns { get; private set; }
 
         public event EventHandler LaunchRequested;
 
         public AppTile(AppEntry entry, int columns)
         {
             Entry = entry;
+            Columns = columns;
             double tileSize = LayoutMetrics.TileSize(columns);
             double iconSize = LayoutMetrics.IconSizeFor(columns);
             double itemHeight = LayoutMetrics.ItemHeight(columns, true);
@@ -43,7 +50,13 @@ namespace EveryGo
             Tag = "interactive";
             RenderTransformOrigin = new Point(0.5, 0.5);
             _appearScale = new ScaleTransform(1, 1);
-            RenderTransform = _appearScale;
+            _liftScale = new ScaleTransform(1, 1);
+            _motion = new TranslateTransform(0, 0);
+            TransformGroup tileTransform = new TransformGroup();
+            tileTransform.Children.Add(_appearScale);
+            tileTransform.Children.Add(_liftScale);
+            tileTransform.Children.Add(_motion);
+            RenderTransform = tileTransform;
 
             _pressScale = new ScaleTransform(1, 1);
             _hoverLift = new TranslateTransform(0, 0);
@@ -128,11 +141,13 @@ namespace EveryGo
 
             MouseEnter += delegate
             {
+                if (_dragging) return;
                 _surface.Background = Theme.TileHoverBrush;
                 AnimateLift(-2.0);
             };
             MouseLeave += delegate
             {
+                if (_dragging) return;
                 _surface.Background = Theme.TileBackgroundBrush;
                 AnimateLift(0);
                 if (_pressed)
@@ -166,6 +181,121 @@ namespace EveryGo
         public void SetIcon(BitmapSource source)
         {
             if (source != null) _icon.Source = source;
+        }
+
+        /// <summary>列数一致才能复用（方块尺寸与文字宽度都按列数计算）。</summary>
+        public bool CanReuse(int columns)
+        {
+            return Columns == columns;
+        }
+
+        /// <summary>取消尚未完成的按下手势，拖动开始时调用，避免松手后误启动应用。</summary>
+        public void CancelPress()
+        {
+            if (!_pressed) return;
+            _pressed = false;
+            AnimatePress(1.0, 120);
+        }
+
+        /// <summary>拖动排序：把方块提成跟随指针的幽灵（放大、投影、半透明），并退出命中测试。</summary>
+        public void BeginDragVisual()
+        {
+            _dragging = true;
+            _pressed = false;
+            IsHitTestVisible = false;
+            Cursor = Cursors.SizeAll;
+            _surface.Background = Theme.TileHoverBrush;
+            Opacity = 0.96;
+            Effect = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                BlurRadius = 20,
+                ShadowDepth = 7,
+                Direction = 270,
+                Opacity = 0.55,
+                RenderingBias = RenderingBias.Performance
+            };
+            AnimateScale(_liftScale, 1.05, 110);
+        }
+
+        /// <summary>拖动排序：设置视觉位移（拖动跟随或让位），单位为 DIP。</summary>
+        public void SetMotion(double dx, double dy, bool animate, int milliseconds)
+        {
+            if (!animate)
+            {
+                _motion.BeginAnimation(TranslateTransform.XProperty, null);
+                _motion.BeginAnimation(TranslateTransform.YProperty, null);
+                _motion.X = dx;
+                _motion.Y = dy;
+                return;
+            }
+
+            DoubleAnimation moveX = new DoubleAnimation(dx, TimeSpan.FromMilliseconds(milliseconds));
+            moveX.EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut };
+            moveX.FillBehavior = FillBehavior.HoldEnd;
+            DoubleAnimation moveY = new DoubleAnimation(dy, TimeSpan.FromMilliseconds(milliseconds));
+            moveY.EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut };
+            moveY.FillBehavior = FillBehavior.HoldEnd;
+            _motion.BeginAnimation(TranslateTransform.XProperty, moveX);
+            _motion.BeginAnimation(TranslateTransform.YProperty, moveY);
+        }
+
+        /// <summary>拖动结束：撤销幽灵效果。</summary>
+        public void EndDragVisual()
+        {
+            if (!_dragging) return;
+            _dragging = false;
+            IsHitTestVisible = true;
+            Cursor = null;
+            Opacity = 1.0;
+            Effect = null;
+            _surface.Background = Theme.TileBackgroundBrush;
+            AnimateScale(_liftScale, 1.0, 90);
+            _motion.BeginAnimation(TranslateTransform.XProperty, null);
+            _motion.BeginAnimation(TranslateTransform.YProperty, null);
+            _motion.X = 0;
+            _motion.Y = 0;
+        }
+
+        /// <summary>面板重建复用旧方块时，把一切动画与拖动残留还原到静止状态。</summary>
+        public void ResetVisualState()
+        {
+            _dragging = false;
+            _pressed = false;
+            IsHitTestVisible = true;
+            Cursor = null;
+            Effect = null;
+            _surface.Background = Theme.TileBackgroundBrush;
+
+            ClearScale(_appearScale);
+            ClearScale(_liftScale);
+            _motion.BeginAnimation(TranslateTransform.XProperty, null);
+            _motion.BeginAnimation(TranslateTransform.YProperty, null);
+            _motion.X = 0;
+            _motion.Y = 0;
+
+            BeginAnimation(OpacityProperty, null);
+            Opacity = 1.0;
+        }
+
+        private static void ClearScale(ScaleTransform transform)
+        {
+            transform.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            transform.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            transform.ScaleX = 1.0;
+            transform.ScaleY = 1.0;
+        }
+
+        private static void AnimateScale(ScaleTransform transform, double target, int milliseconds)
+        {
+            DoubleAnimation scaleX = new DoubleAnimation(target, TimeSpan.FromMilliseconds(milliseconds));
+            scaleX.EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut };
+            scaleX.FillBehavior = FillBehavior.HoldEnd;
+            DoubleAnimation scaleY = new DoubleAnimation(target, TimeSpan.FromMilliseconds(milliseconds));
+            scaleY.EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut };
+            scaleY.FillBehavior = FillBehavior.HoldEnd;
+            transform.BeginAnimation(ScaleTransform.ScaleXProperty, scaleX);
+            transform.BeginAnimation(ScaleTransform.ScaleYProperty, scaleY);
         }
 
         public void RefreshMissing()

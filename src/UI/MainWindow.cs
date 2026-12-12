@@ -55,6 +55,24 @@ namespace EveryGo
         private bool _readyForSave;
         private bool _exiting;
 
+        // ---- 拖动排序状态（同排 / 跨行）----
+        /// <summary>按住后移动超过该距离（DIP）才进入拖动，低于阈值仍是单击启动。</summary>
+        private const double DragThreshold = 6.0;
+        private AppTile _dragCandidate;
+        private bool _dragArmed;
+        private Point _dragStartPoint;
+        private bool _dragActive;
+        private AppTile _dragTile;
+        private int _dragSourceIndex = -1;
+        private int _dragTargetIndex = -1;
+        private Point _dragGrab;
+        private Point _dragTileOrigin;
+        private Canvas _dragLayer;
+        private Rectangle _dragPlaceholder;
+        private DispatcherTimer _autoScrollTimer;
+        private long _lastAutoRowTicks;
+        private static readonly Brush DropFillBrush = CreateDropFillBrush();
+
         public MainWindow(ConfigStore store, Config config, string loadNotice)
         {
             _store = store;
@@ -67,6 +85,15 @@ namespace EveryGo
 
             _saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
             _saveTimer.Tick += OnSaveTimerTick;
+
+            _autoScrollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
+            _autoScrollTimer.Tick += OnAutoScrollTick;
+
+            PreviewMouseMove += OnWindowPreviewMouseMove;
+            PreviewMouseLeftButtonUp += OnWindowPreviewMouseLeftButtonUp;
+            PreviewKeyDown += OnWindowPreviewKeyDown;
+            LostMouseCapture += OnWindowLostMouseCapture;
+            Deactivated += OnWindowDeactivated;
 
             _iconRefreshTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
             _iconRefreshTimer.Tick += delegate
@@ -207,6 +234,7 @@ namespace EveryGo
             _gridHost.SizeChanged += delegate { UpdatePagerUi(); };
             // 滚动只由折叠模式接管；先挂到这里，网格铺满可见区域时仍能收到滚轮。
             _gridHost.PreviewMouseWheel += OnGridPreviewMouseWheel;
+            _gridHost.PreviewMouseLeftButtonDown += OnGridPreviewMouseLeftButtonDown;
             _gridScroll = new ScrollViewer
             {
                 Content = _gridHost,
@@ -669,6 +697,12 @@ namespace EveryGo
 
         private void OnGridPreviewMouseWheel(object sender, MouseWheelEventArgs e)
         {
+            if (_dragActive)
+            {
+                // 拖动排序期间滚轮交给自动翻行/滚动，避免面板跟着滚动导致落点跳动。
+                e.Handled = true;
+                return;
+            }
             if (!IsCollapsed) return;
             if (e.Delta == 0) return;
             StepRow(e.Delta > 0 ? -1 : 1);
@@ -764,6 +798,9 @@ namespace EveryGo
         {
             if (_gridHost == null) return;
 
+            // 复用旧方块：拖动排序 / 增删后不重建控件，避免图标异步重载造成一帧空白。
+            Dictionary<string, AppTile> previous =
+                new Dictionary<string, AppTile>(_tiles, StringComparer.OrdinalIgnoreCase);
             _gridHost.Children.Clear();
             _gridHost.RowDefinitions.Clear();
             _tiles.Clear();
@@ -775,9 +812,7 @@ namespace EveryGo
 
             int totalItems = _config.apps.Count + 1;
             // 折叠模式按整行翻页：把最后一行补齐到整列，换行时不会出现半行错位。
-            int layoutItems = IsCollapsed && totalItems > columns
-                ? (int)Math.Ceiling(totalItems / (double)columns) * columns
-                : totalItems;
+            int layoutItems = LayoutMetrics.LayoutItems(totalItems, columns, IsCollapsed);
             int rows = Math.Max(1, (int)Math.Ceiling(layoutItems / (double)columns));
             for (int i = 0; i < rows; i++)
             {
@@ -786,11 +821,13 @@ namespace EveryGo
             }
 
             bool centerRows = totalItems < columns;
-            int index = 0;
             for (int row = 0; row < rows; row++)
             {
                 int rowStart = row * columns;
                 int rowCount = Math.Min(columns, layoutItems - rowStart);
+                // 折叠模式补齐整行只是为了换行偏移，补位槽不能再渲染「＋」。
+                int visibleCount = Math.Min(rowCount, Math.Max(0, totalItems - rowStart));
+                if (visibleCount <= 0) continue;
 
                 StackPanel rowPanel = new StackPanel
                 {
@@ -799,22 +836,34 @@ namespace EveryGo
                     HorizontalAlignment = centerRows ? HorizontalAlignment.Center : HorizontalAlignment.Left
                 };
 
-                for (int column = 0; column < rowCount; column++)
+                for (int column = 0; column < visibleCount; column++)
                 {
+                    int index = rowStart + column;
                     FrameworkElement item;
                     if (index < _config.apps.Count)
                     {
                         AppEntry app = _config.apps[index];
-                        AppTile tile = new AppTile(app, columns);
-                        tile.LaunchRequested += OnTileLaunchRequested;
-                        tile.RefreshMissing();
-                        tile.IconKey = IconCache.CacheKeyFor(app.path);
-                        if (!tile.IsMissing) LoadIcon(tile);
-                        if (!string.IsNullOrEmpty(_pendingAppearId)
-                            && string.Equals(_pendingAppearId, app.id, StringComparison.OrdinalIgnoreCase))
+                        AppTile tile;
+                        AppTile reused;
+                        if (previous.TryGetValue(app.id, out reused) && reused.CanReuse(columns))
                         {
-                            tile.PlayAppear();
+                            tile = reused;
+                            DetachFromParent(tile);
+                            tile.ResetVisualState();
                         }
+                        else
+                        {
+                            tile = new AppTile(app, columns);
+                            tile.LaunchRequested += OnTileLaunchRequested;
+                            tile.IconKey = IconCache.CacheKeyFor(app.path);
+                            if (!tile.IsMissing) LoadIcon(tile);
+                            if (!string.IsNullOrEmpty(_pendingAppearId)
+                                && string.Equals(_pendingAppearId, app.id, StringComparison.OrdinalIgnoreCase))
+                            {
+                                tile.PlayAppear();
+                            }
+                        }
+                        tile.RefreshMissing();
                         tile.ContextMenu = BuildTileMenu(tile);
                         _tiles[app.id] = tile;
                         item = tile;
@@ -824,9 +873,8 @@ namespace EveryGo
                         item = CreateAddTile(tileSize);
                     }
 
-                    item.Margin = new Thickness(0, 0, column < rowCount - 1 ? LayoutMetrics.GridGap : 0, 0);
+                    item.Margin = new Thickness(0, 0, column < visibleCount - 1 ? LayoutMetrics.GridGap : 0, 0);
                     rowPanel.Children.Add(item);
-                    index++;
                 }
 
                 Grid.SetRow(rowPanel, row);
@@ -834,6 +882,386 @@ namespace EveryGo
             }
 
             _pendingAppearId = null;
+        }
+
+        private static void DetachFromParent(FrameworkElement element)
+        {
+            Panel panel = element == null ? null : element.Parent as Panel;
+            if (panel != null) panel.Children.Remove(element);
+        }
+
+        // ==================== 拖动排序（同排 / 跨行） ====================
+
+        /// <summary>按下时记录候选方块；真正的拖动要等指针移动超过阈值，避免影响单击启动。</summary>
+        private void OnGridPreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            _dragArmed = false;
+            _dragCandidate = null;
+            if (e.ChangedButton != MouseButton.Left) return;
+            if (_dragActive) return;
+            if (_config.apps.Count < 2) return;
+            if (_card != null && _card.ContextMenu != null && _card.ContextMenu.IsOpen) return;
+
+            AppTile tile = FindAncestorTile(e.OriginalSource);
+            if (tile == null || tile.Entry == null) return;
+            if (IndexOfApp(tile.Entry.id) < 0) return;
+
+            _dragCandidate = tile;
+            _dragStartPoint = e.GetPosition(this);
+            _dragArmed = true;
+        }
+
+        private void OnWindowPreviewMouseMove(object sender, MouseEventArgs e)
+        {
+            if (!_dragArmed && !_dragActive) return;
+            if (e.LeftButton != MouseButtonState.Pressed)
+            {
+                if (_dragActive) EndTileDrag(false);
+                _dragArmed = false;
+                _dragCandidate = null;
+                return;
+            }
+
+            Point windowPoint = e.GetPosition(this);
+            if (!_dragActive)
+            {
+                double dx = Math.Abs(windowPoint.X - _dragStartPoint.X);
+                double dy = Math.Abs(windowPoint.Y - _dragStartPoint.Y);
+                if (dx < DragThreshold && dy < DragThreshold) return;
+                BeginTileDrag(windowPoint);
+                if (!_dragActive) return;
+            }
+
+            Point gridPoint = e.GetPosition(_gridHost);
+            UpdateDragVisual(gridPoint);
+            UpdateDropTarget(gridPoint);
+            e.Handled = true;
+        }
+
+        private void OnWindowPreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (!_dragActive)
+            {
+                _dragArmed = false;
+                _dragCandidate = null;
+                return;
+            }
+            e.Handled = true;
+            EndTileDrag(true);
+        }
+
+        private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (!_dragActive) return;
+            if (e.Key != Key.Escape) return;
+            e.Handled = true;
+            EndTileDrag(false);
+            ShowToast("已取消排序", false);
+        }
+
+        private void OnWindowLostMouseCapture(object sender, MouseEventArgs e)
+        {
+            if (!_dragActive) return;
+            EndTileDrag(false);
+        }
+
+        private void OnWindowDeactivated(object sender, EventArgs e)
+        {
+            if (!_dragActive) return;
+            EndTileDrag(false);
+        }
+
+        private void BeginTileDrag(Point windowPoint)
+        {
+            AppTile tile = _dragCandidate;
+            if (tile == null || tile.Entry == null)
+            {
+                _dragArmed = false;
+                return;
+            }
+            int index = IndexOfApp(tile.Entry.id);
+            if (index < 0)
+            {
+                _dragArmed = false;
+                _dragCandidate = null;
+                return;
+            }
+
+            _dragActive = true;
+            _dragArmed = false;
+            _dragCandidate = null;
+            _dragSourceIndex = index;
+            _dragTargetIndex = index;
+            _dragTile = tile;
+            tile.CancelPress();
+            tile.BeginDragVisual();
+
+            // 整行提到其它行之上，幽灵才能跨行显示而不被后续行盖住。
+            FrameworkElement rowPanel = tile.Parent as FrameworkElement;
+            if (rowPanel != null) Panel.SetZIndex(rowPanel, 20);
+            Panel.SetZIndex(tile, 10);
+
+            Point gridPoint = TranslatePoint(windowPoint, _gridHost);
+            Point origin = tile.TranslatePoint(new Point(0, 0), _gridHost);
+            if (double.IsNaN(gridPoint.X) || double.IsNaN(gridPoint.Y)
+                || double.IsNaN(origin.X) || double.IsNaN(origin.Y))
+            {
+                Logger.Warn("拖动排序：坐标换算失败，放弃本次拖动");
+                EndTileDrag(false);
+                return;
+            }
+
+            _dragTileOrigin = origin;
+            _dragGrab = new Point(gridPoint.X - origin.X, gridPoint.Y - origin.Y);
+
+            CreateDragLayer();
+            UpdateDragVisual(gridPoint);
+            UpdateDropTarget(gridPoint);
+
+            // 拖动期间网格不参与命中测试，避免下方方块闪出悬停态。
+            _gridHost.IsHitTestVisible = false;
+            Mouse.OverrideCursor = Cursors.SizeAll;
+            Focus();
+            if (!CaptureMouse())
+            {
+                Logger.Warn("拖动排序：鼠标捕获失败，指针离开窗口后可能中断拖动");
+            }
+            _lastAutoRowTicks = 0;
+            if (_autoScrollTimer != null) _autoScrollTimer.Start();
+            Logger.Info("开始拖动排序：「" + tile.Entry.name + "」当前第 " + (index + 1) + " 位");
+        }
+
+        /// <summary>幽灵跟随指针：保持按下时指针在方块内的相对位置。</summary>
+        private void UpdateDragVisual(Point gridPoint)
+        {
+            if (_dragTile == null) return;
+            double dx = gridPoint.X - _dragGrab.X - _dragTileOrigin.X;
+            double dy = gridPoint.Y - _dragGrab.Y - _dragTileOrigin.Y;
+            _dragTile.SetMotion(dx, dy, false, 0);
+        }
+
+        /// <summary>换算落点并更新虚线空位与其它方块的让位动画。</summary>
+        private void UpdateDropTarget(Point gridPoint)
+        {
+            if (!_dragActive || _dragTile == null) return;
+            int columns = _config.gridColumns;
+            int appCount = _config.apps.Count;
+            if (appCount <= 0) return;
+
+            bool withLabels = appCount > 0;
+            int itemCount = appCount + 1;
+            int layoutItems = LayoutMetrics.LayoutItems(itemCount, columns, IsCollapsed);
+            bool centeredRows = itemCount < columns;
+            int target = ReorderMath.ResolveInsertIndex(
+                gridPoint.X, gridPoint.Y, columns, itemCount, appCount, withLabels, layoutItems, centeredRows);
+
+            if (target == _dragTargetIndex && _dragPlaceholder != null) return;
+            _dragTargetIndex = target;
+            PositionDropMark(target, columns, withLabels, layoutItems, centeredRows);
+            AnimateGiveWay(target, columns, withLabels, layoutItems, centeredRows);
+        }
+
+        private void PositionDropMark(int target, int columns, bool withLabels, int layoutItems, bool centeredRows)
+        {
+            if (_dragPlaceholder == null) return;
+            Canvas.SetLeft(_dragPlaceholder, LayoutMetrics.SlotLeft(target, columns, layoutItems, centeredRows));
+            Canvas.SetTop(_dragPlaceholder, LayoutMetrics.SlotTop(target, columns, withLabels));
+        }
+
+        /// <summary>其余方块按新顺序滑到相邻槽位：拖动项原地留空，形成插入位置。</summary>
+        private void AnimateGiveWay(int target, int columns, bool withLabels, int layoutItems, bool centeredRows)
+        {
+            int count = _config.apps.Count;
+            for (int i = 0; i < count; i++)
+            {
+                AppEntry app = _config.apps[i];
+                if (app == null) continue;
+                AppTile tile = FindTile(app.id);
+                if (tile == null || tile == _dragTile) continue;
+
+                int newIndex = ReorderMath.ShiftedIndex(i, _dragSourceIndex, target);
+                double oldX = LayoutMetrics.SlotLeft(i, columns, layoutItems, centeredRows);
+                double oldY = LayoutMetrics.SlotTop(i, columns, withLabels);
+                double newX = LayoutMetrics.SlotLeft(newIndex, columns, layoutItems, centeredRows);
+                double newY = LayoutMetrics.SlotTop(newIndex, columns, withLabels);
+                tile.SetMotion(newX - oldX, newY - oldY, true, 140);
+            }
+        }
+
+        private void CreateDragLayer()
+        {
+            RemoveDragLayer();
+            int columns = _config.gridColumns;
+            bool withLabels = _config.apps.Count > 0;
+            int rows = Math.Max(1, _gridHost.RowDefinitions.Count);
+            int itemCount = _config.apps.Count + 1;
+            int layoutItems = LayoutMetrics.LayoutItems(itemCount, columns, IsCollapsed);
+            bool centeredRows = itemCount < columns;
+
+            _dragLayer = new Canvas
+            {
+                Width = LayoutMetrics.GridWidth(columns),
+                Height = _gridHost.Height,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                IsHitTestVisible = false
+            };
+            Grid.SetRowSpan(_dragLayer, rows);
+            Panel.SetZIndex(_dragLayer, 15);
+
+            _dragPlaceholder = new Rectangle
+            {
+                Width = LayoutMetrics.TileSize(columns),
+                Height = LayoutMetrics.ItemHeight(columns, withLabels),
+                RadiusX = LayoutMetrics.TileRadius,
+                RadiusY = LayoutMetrics.TileRadius,
+                Fill = DropFillBrush,
+                Stroke = Theme.AccentBrush,
+                StrokeThickness = 1.2,
+                StrokeDashArray = new DoubleCollection { 4, 3 },
+                IsHitTestVisible = false
+            };
+            _dragLayer.Children.Add(_dragPlaceholder);
+            _gridHost.Children.Add(_dragLayer);
+
+            PositionDropMark(
+                _dragTargetIndex < 0 ? 0 : _dragTargetIndex,
+                columns, withLabels, layoutItems, centeredRows);
+        }
+
+        private void RemoveDragLayer()
+        {
+            if (_dragLayer != null && _gridHost != null)
+            {
+                _dragLayer.Children.Clear();
+                _gridHost.Children.Remove(_dragLayer);
+            }
+            _dragLayer = null;
+            _dragPlaceholder = null;
+        }
+
+        private void EndTileDrag(bool commit)
+        {
+            if (!_dragActive) return;
+            _dragActive = false;
+            _dragArmed = false;
+            _dragCandidate = null;
+            if (_autoScrollTimer != null) _autoScrollTimer.Stop();
+            Mouse.OverrideCursor = null;
+            try
+            {
+                if (Mouse.Captured == this) ReleaseMouseCapture();
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
+            int source = _dragSourceIndex;
+            int target = _dragTargetIndex;
+            AppTile tile = _dragTile;
+            _dragTile = null;
+            _dragSourceIndex = -1;
+            _dragTargetIndex = -1;
+
+            if (commit && source >= 0 && target >= 0) CommitReorder(source, target);
+
+            RemoveDragLayer();
+            if (tile != null) tile.EndDragVisual();
+            if (_gridHost != null) _gridHost.IsHitTestVisible = true;
+            RebuildPanel();
+        }
+
+        /// <summary>把应用从 source 移到 target 并立即落盘；顺序变化在配置里就是最终顺序。</summary>
+        private void CommitReorder(int source, int target)
+        {
+            int count = _config.apps.Count;
+            if (count < 2) return;
+            if (source < 0 || source >= count) return;
+            int to = Config.ClampInt(target, 0, count - 1);
+            if (to == source) return;
+
+            AppEntry moving = _config.apps[source];
+            if (moving == null) return;
+            _config.apps.RemoveAt(source);
+            _config.apps.Insert(to, moving);
+            SaveNow();
+            Logger.Info("拖动排序：「" + moving.name + "」第 " + (source + 1) + " 位 → 第 " + (to + 1) + " 位");
+        }
+
+        /// <summary>指针停在视口上下边缘时自动翻行（折叠）或滚动（展开），保证跨行拖得到。</summary>
+        private void OnAutoScrollTick(object sender, EventArgs e)
+        {
+            if (!_dragActive) return;
+            Point viewPoint = Mouse.GetPosition(_gridScroll);
+            if (double.IsNaN(viewPoint.X) || double.IsNaN(viewPoint.Y)) return;
+
+            double viewportHeight = Math.Max(1.0, _gridScroll.ViewportHeight);
+            double edge = Math.Min(22.0, viewportHeight * 0.3);
+            bool up = viewPoint.Y < edge;
+            bool down = viewPoint.Y > viewportHeight - edge;
+            if (!up && !down) return;
+
+            if (IsCollapsed)
+            {
+                // 折叠模式一行一翻，太快会跳过目标行。
+                long now = DateTime.UtcNow.Ticks;
+                if (now - _lastAutoRowTicks < TimeSpan.TicksPerMillisecond * 260) return;
+                int before = _visibleRow;
+                StepRow(up ? -1 : 1);
+                if (before == _visibleRow) return;
+                _lastAutoRowTicks = now;
+            }
+            else
+            {
+                double offset = _gridScroll.VerticalOffset + (down ? 9.0 : -9.0);
+                double max = Math.Max(0.0, _gridScroll.ScrollableHeight);
+                if (offset < 0) offset = 0;
+                if (offset > max) offset = max;
+                if (Math.Abs(offset - _gridScroll.VerticalOffset) < 0.5) return;
+                _gridScroll.ScrollToVerticalOffset(offset);
+            }
+
+            Point gridPoint = Mouse.GetPosition(_gridHost);
+            if (double.IsNaN(gridPoint.X) || double.IsNaN(gridPoint.Y)) return;
+            UpdateDragVisual(gridPoint);
+            UpdateDropTarget(gridPoint);
+        }
+
+        private int IndexOfApp(string appId)
+        {
+            if (string.IsNullOrEmpty(appId)) return -1;
+            for (int i = 0; i < _config.apps.Count; i++)
+            {
+                AppEntry app = _config.apps[i];
+                if (app != null && string.Equals(app.id, appId, StringComparison.OrdinalIgnoreCase)) return i;
+            }
+            return -1;
+        }
+
+        private static AppTile FindAncestorTile(object source)
+        {
+            DependencyObject node = source as DependencyObject;
+            while (node != null)
+            {
+                AppTile tile = node as AppTile;
+                if (tile != null) return tile;
+                try
+                {
+                    node = VisualTreeHelper.GetParent(node);
+                }
+                catch (InvalidOperationException)
+                {
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        private static Brush CreateDropFillBrush()
+        {
+            SolidColorBrush brush = new SolidColorBrush(Color.FromArgb(38, 0x7F, 0xB2, 0xFF));
+            brush.Freeze();
+            return brush;
         }
 
         private FrameworkElement CreateAddTile(double size)

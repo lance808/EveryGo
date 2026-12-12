@@ -126,5 +126,41 @@ namespace EveryGo
         {
             return Math.Max(0, row) * (ItemHeight(columns, withLabels) + GridGap);
         }
+
+        /// <summary>
+        /// 拖动排序使用的槽位总数：折叠模式把最后一行补齐到整列，与 RenderGrid 的布局一致。
+        /// </summary>
+        public static int LayoutItems(int itemCount, int columns, bool collapsed)
+        {
+            int count = Math.Max(1, itemCount);
+            if (columns <= 0) return count;
+            if (collapsed && count > columns)
+            {
+                return (int)Math.Ceiling(count / (double)columns) * columns;
+            }
+            return count;
+        }
+
+        /// <summary>拖动排序：第 index 个槽位的左上角 X（含最后一行整行居中的情况）。</summary>
+        public static double SlotLeft(int index, int columns, int layoutItems, bool centeredRows)
+        {
+            if (columns <= 0) return 0;
+            int safeIndex = Math.Max(0, index);
+            int row = safeIndex / columns;
+            int rowStart = row * columns;
+            int rowCount = Math.Min(columns, Math.Max(1, layoutItems - rowStart));
+            double tileSize = TileSize(columns);
+            double rowWidth = rowCount * tileSize + (rowCount - 1) * GridGap;
+            double left = centeredRows ? Math.Max(0, (GridWidth(columns) - rowWidth) / 2.0) : 0;
+            return left + (safeIndex - rowStart) * (tileSize + GridGap);
+        }
+
+        /// <summary>拖动排序：第 index 个槽位的左上角 Y。</summary>
+        public static double SlotTop(int index, int columns, bool withLabels)
+        {
+            if (columns <= 0) return 0;
+            int row = Math.Max(0, index) / columns;
+            return row * (ItemHeight(columns, withLabels) + GridGap);
+        }
     }
 }

@@ -54,6 +54,8 @@ namespace EveryGo
                 RunCase(cases, "面板尺寸计算", TestLayoutMetrics);
                 RunCase(cases, "折叠模式行数/翻页", TestCollapseMetrics);
                 RunCase(cases, "折叠模式配置往返", delegate { TestCollapsedConfig(tempRoot); });
+                RunCase(cases, "拖动排序顺序与跨行槽位", TestReorderMath);
+                RunCase(cases, "拖动排序配置往返", delegate { TestReorderConfig(tempRoot); });
                 RunCase(cases, "启动参数与工作目录", TestLaunchSpec);
                 RunCase(cases, "开机自启值与路径判定", TestAutostartValue);
                 RunCase(cases, "图标提取与缓存", delegate { TestIconCache(tempRoot); });
@@ -465,6 +467,118 @@ namespace EveryGo
             Config legacy = store.Load(out notice);
             Expect(notice == "", "缺少 collapsed 字段不应视为损坏");
             Expect(!legacy.collapsed, "旧配置应默认展开");
+        }
+
+        private static void TestReorderMath()
+        {
+            // 同向 / 反向 / 原地 / 越界：Move 必须得到与拖放一致的最终顺序。
+            Expect(Join(ReorderMath.Move(new int[] { 0, 1, 2, 3, 4, 5 }, 1, 4)) == "0,2,3,4,1,5", "同向移动顺序错误");
+            Expect(Join(ReorderMath.Move(new int[] { 0, 1, 2, 3, 4, 5 }, 4, 1)) == "0,4,1,2,3,5", "反向移动顺序错误");
+            Expect(Join(ReorderMath.Move(new int[] { 0, 1, 2 }, 1, 1)) == "0,1,2", "原地移动应保持不变");
+            Expect(Join(ReorderMath.Move(new int[] { 0, 1, 2 }, 0, 99)) == "1,2,0", "越界目标应钳制到末尾");
+            Expect(Join(ReorderMath.Move(new int[] { 0, 1, 2 }, 2, -5)) == "2,0,1", "负数目标应钳制到开头");
+
+            // 4 列、6 应用 + ＋ = 7 槽；跨行拖动到第 2 行第 2 列右半边 → 最终下标 5。
+            const int columns = 4;
+            const int appCount = 6;
+            const int itemCount = 7;
+            int layoutItems = LayoutMetrics.LayoutItems(itemCount, columns, false);
+            Expect(layoutItems == 7, "展开模式槽位数应等于项数");
+            Expect(LayoutMetrics.LayoutItems(7, columns, true) == 8, "折叠模式槽位数应补齐整行");
+
+            double columnStep = LayoutMetrics.TileSize(columns) + LayoutMetrics.GridGap;
+            double rowStep = LayoutMetrics.ItemHeight(columns, true) + LayoutMetrics.GridGap;
+            int crossRow = ReorderMath.ResolveInsertIndex(
+                columnStep + LayoutMetrics.TileSize(columns) * 0.75,
+                rowStep + 4,
+                columns, itemCount, appCount, true, layoutItems, false);
+            Expect(crossRow == 5, "跨行插入下标应为 5，实际 " + crossRow);
+
+            int sameRow = ReorderMath.ResolveInsertIndex(
+                columnStep + LayoutMetrics.TileSize(columns) * 0.75, 4,
+                columns, itemCount, appCount, true, layoutItems, false);
+            Expect(sameRow == 2, "同排插入下标应为 2，实际 " + sameRow);
+
+            // 指针落在「＋」或末行空白：插入下标钳制到最后一位。
+            int onAdd = ReorderMath.ResolveInsertIndex(
+                columnStep * 2, rowStep + 4,
+                columns, itemCount, appCount, true, layoutItems, false);
+            Expect(onAdd == 5, "拖到＋上应排到末尾，实际 " + onAdd);
+            int farRight = ReorderMath.ResolveInsertIndex(
+                400, rowStep + 4,
+                columns, itemCount, appCount, true, layoutItems, false);
+            Expect(farRight == 5, "拖到末行空白应排到末尾，实际 " + farRight);
+
+            // 让位：from → to 时，区间内的方块各移动一格，区间外不动。
+            Expect(ReorderMath.ShiftedIndex(0, 0, 5) == 5, "拖动项应落到目标槽");
+            Expect(ReorderMath.ShiftedIndex(1, 0, 5) == 0, "向后让位应左移一格");
+            Expect(ReorderMath.ShiftedIndex(5, 0, 5) == 4, "区间末位应左移一格");
+            Expect(ReorderMath.ShiftedIndex(6, 0, 5) == 6, "区间外的项不应移动");
+            Expect(ReorderMath.ShiftedIndex(5, 5, 1) == 1, "反向拖动项应落到目标槽");
+            Expect(ReorderMath.ShiftedIndex(1, 5, 1) == 2, "反向让位应右移一格");
+            Expect(ReorderMath.ShiftedIndex(4, 5, 1) == 5, "反向区间末位应右移一格");
+
+            // 槽位度量：跨行时列、行都要换算，最后一行居中时首槽带偏移。
+            Expect(Math.Abs(LayoutMetrics.SlotLeft(0, columns, 7, false)) < 0.01, "首槽 X 应为 0");
+            Expect(Math.Abs(LayoutMetrics.SlotLeft(5, columns, 7, false) - columnStep) < 0.01, "跨行槽位应换列");
+            Expect(Math.Abs(LayoutMetrics.SlotTop(5, columns, true) - rowStep) < 0.01, "跨行槽位应换行");
+            double centeredLeft = (LayoutMetrics.GridWidth(columns)
+                - (3 * LayoutMetrics.TileSize(columns) + 2 * LayoutMetrics.GridGap)) / 2.0;
+            Expect(Math.Abs(LayoutMetrics.SlotLeft(0, columns, 3, true) - centeredLeft) < 0.01,
+                "居中行首槽应带左侧偏移");
+            Expect(Math.Abs(LayoutMetrics.SlotLeft(1, columns, 3, true) - centeredLeft - columnStep) < 0.01,
+                "居中行内槽位应按列步进");
+        }
+
+        private static void TestReorderConfig(string tempRoot)
+        {
+            AppPaths paths = AppPaths.ForDirectory(Path.Combine(tempRoot, "reorder"));
+            ConfigStore store = new ConfigStore(paths);
+
+            Config config = new Config();
+            config.apps.Add(new AppEntry("a", @"D:\工具\A.exe", "A"));
+            config.apps.Add(new AppEntry("b", @"D:\工具\B.exe", "B"));
+            config.apps.Add(new AppEntry("c", @"D:\工具\C.exe", "C"));
+            config.apps.Add(new AppEntry("d", @"D:\工具\D.exe", "D"));
+            store.Save(config);
+
+            string notice;
+            Config draft = store.Load(out notice);
+            Expect(notice == "", "排序前配置不应损坏");
+
+            // 模拟把第 1 个应用拖到第 4 个位置（4 列时等于跨到下一行末尾）。
+            int[] moved = ReorderMath.Move(new int[] { 0, 1, 2, 3 }, 0, 3);
+            List<AppEntry> reordered = new List<AppEntry>();
+            for (int i = 0; i < moved.Length; i++) reordered.Add(draft.apps[moved[i]]);
+            draft.apps = reordered;
+            store.Save(draft);
+
+            Config loaded = store.Load(out notice);
+            Expect(notice == "", "排序后配置不应损坏");
+            Expect(loaded.apps.Count == 4, "排序后应保留全部应用");
+            Expect(loaded.apps[0].id == "b" && loaded.apps[1].id == "c"
+                && loaded.apps[2].id == "d" && loaded.apps[3].id == "a",
+                "拖动排序顺序应持久化");
+            Expect(loaded.apps[3].name == "A", "排序后名称不应丢失");
+
+            // Normalize 会随保存/读取执行，绝不能打乱用户拖出来的顺序。
+            Config normalized = new Config();
+            normalized.apps = new List<AppEntry>(loaded.apps);
+            normalized.Normalize();
+            Expect(normalized.apps[0].id == "b" && normalized.apps[3].id == "a",
+                "Normalize 不应重排应用顺序");
+        }
+
+        private static string Join(int[] values)
+        {
+            if (values == null) return "";
+            StringBuilder builder = new StringBuilder();
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (i > 0) builder.Append(",");
+                builder.Append(values[i].ToString());
+            }
+            return builder.ToString();
         }
 
         private static void TestLaunchSpec()
